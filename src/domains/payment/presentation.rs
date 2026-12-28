@@ -60,10 +60,7 @@ pub struct PaymentGrpcHandler {
 }
 
 impl PaymentGrpcHandler {
-    pub fn new(
-        charge_uc: Arc<ChargePaymentUseCase>,
-        get_uc: Arc<GetPaymentUseCase>,
-    ) -> Self {
+    pub fn new(charge_uc: Arc<ChargePaymentUseCase>, get_uc: Arc<GetPaymentUseCase>) -> Self {
         Self { charge_uc, get_uc }
     }
 }
@@ -162,7 +159,13 @@ mod tests {
         req.metadata_mut()
             .insert(USER_ID_HEADER, "U01".parse().unwrap());
 
-        let payment = handler.charge(req).await.unwrap().into_inner().payment.unwrap();
+        let payment = handler
+            .charge(req)
+            .await
+            .unwrap()
+            .into_inner()
+            .payment
+            .unwrap();
         assert_eq!(payment.order_id, "ORD-01");
         assert_eq!(payment.user_id, "U01");
         assert_eq!(payment.status, proto::PaymentStatus::Succeeded as i32);

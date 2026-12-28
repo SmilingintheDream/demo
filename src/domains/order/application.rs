@@ -1,14 +1,91 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::domain::{
     CheckoutDomainService, DiscountPolicy, Order, OrderError, OrderItemInput, OrderRepository,
-    PaymentMethodKind, PaymentProcessor, PaymentReceipt, ProductCatalog,
+    PaymentMethodKind, PaymentProcessor, PaymentReceipt, ProductCatalog, ProductSnapshot,
 };
 
 pub struct CreateOrderCommand {
     pub user_id: String,
     pub items: Vec<OrderItemInput>,
     pub discount_code: String,
+}
+
+fn normalize_and_merge_items(items: &[OrderItemInput]) -> Result<Vec<(String, u32)>, OrderError> {
+    if items.is_empty() {
+        return Err(OrderError::EmptyItems);
+    }
+
+    let mut merged: Vec<(String, u32)> = Vec::with_capacity(items.len());
+    let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(items.len());
+
+    for item in items {
+        let id = item.product_id.trim();
+        if id.is_empty() {
+            return Err(OrderError::ProductNotFound(String::new()));
+        }
+        if item.quantity == 0 {
+            return Err(OrderError::InvalidQuantity);
+        }
+
+        if let Some(&idx) = index_by_id.get(id) {
+            merged[idx].1 = merged[idx]
+                .1
+                .checked_add(item.quantity)
+                .ok_or(OrderError::AmountOverflow)?;
+        } else {
+            index_by_id.insert(id, merged.len());
+            merged.push((id.to_string(), item.quantity));
+        }
+    }
+
+    Ok(merged)
+}
+
+struct StockReservationGuard<'a> {
+    catalog: &'a dyn ProductCatalog,
+    lines: Vec<(ProductSnapshot, u32)>,
+    committed: bool,
+}
+
+impl<'a> StockReservationGuard<'a> {
+    fn new(catalog: &'a dyn ProductCatalog, capacity: usize) -> Self {
+        Self {
+            catalog,
+            lines: Vec::with_capacity(capacity),
+            committed: false,
+        }
+    }
+
+    fn reserve(&mut self, product_id: &str, quantity: u32) -> Result<(), OrderError> {
+        let snapshot = self.catalog.reserve_item(product_id, quantity)?;
+        self.lines.push((snapshot, quantity));
+        Ok(())
+    }
+
+    fn lines(&self) -> &[(ProductSnapshot, u32)] {
+        &self.lines
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for StockReservationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            for (snapshot, quantity) in self.lines.iter().rev() {
+                if let Err(err) = self.catalog.release_item(&snapshot.id, *quantity) {
+                    eprintln!(
+                        "[LỖI ROLLBACK] Không thể hoàn kho sản phẩm '{}' (x{}): {err}",
+                        snapshot.id, quantity
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub struct CreateOrderUseCase {
@@ -29,70 +106,26 @@ impl CreateOrderUseCase {
         if user_id.is_empty() {
             return Err(OrderError::InvalidUserId);
         }
-        if cmd.items.is_empty() {
-            return Err(OrderError::EmptyItems);
-        }
 
-        // Kiểm tra mã giảm giá và input trước khi chạm tới tồn kho
+        let merged_items = normalize_and_merge_items(&cmd.items)?;
         let discount = DiscountPolicy::from_code(&cmd.discount_code)?;
-        for item in &cmd.items {
-            if item.product_id.trim().is_empty() {
-                return Err(OrderError::ProductNotFound(String::new()));
-            }
-            if item.quantity == 0 {
-                return Err(OrderError::InvalidQuantity);
-            }
+
+        let mut reservation = StockReservationGuard::new(self.catalog.as_ref(), merged_items.len());
+        for (product_id, quantity) in &merged_items {
+            reservation.reserve(product_id, *quantity)?;
         }
 
-        let mut reserved: Vec<(String, u32)> = Vec::with_capacity(cmd.items.len());
-        let mut lines = Vec::with_capacity(cmd.items.len());
-
-        for item in &cmd.items {
-            match self.catalog.reserve_item(item.product_id.trim(), item.quantity) {
-                Ok(snapshot) => {
-                    reserved.push((snapshot.id.clone(), item.quantity));
-                    lines.push((snapshot, item.quantity));
-                }
-                Err(err) => {
-                    rollback_reserved(self.catalog.as_ref(), &reserved);
-                    return Err(err);
-                }
-            }
-        }
-
-        let order_id = match self.order_repo.next_id() {
-            Ok(id) => id,
-            Err(err) => {
-                rollback_reserved(self.catalog.as_ref(), &reserved);
-                return Err(err);
-            }
-        };
-
-        let order = match CheckoutDomainService::build_order(
-            order_id,
+        let mut order = CheckoutDomainService::build_order(
+            String::new(),
             user_id.to_string(),
-            &lines,
+            reservation.lines(),
             discount,
-        ) {
-            Ok(order) => order,
-            Err(err) => {
-                rollback_reserved(self.catalog.as_ref(), &reserved);
-                return Err(err);
-            }
-        };
+        )?;
+        order.id = self.order_repo.next_id()?;
+        self.order_repo.save(&order)?;
 
-        if let Err(err) = self.order_repo.save(&order) {
-            rollback_reserved(self.catalog.as_ref(), &reserved);
-            return Err(err);
-        }
-
+        reservation.commit();
         Ok(order)
-    }
-}
-
-fn rollback_reserved(catalog: &dyn ProductCatalog, reserved: &[(String, u32)]) {
-    for (product_id, quantity) in reserved.iter().rev() {
-        let _ = catalog.release_item(product_id, *quantity);
     }
 }
 
@@ -123,6 +156,7 @@ pub struct PayOrderCommand {
     pub method: PaymentMethodKind,
 }
 
+#[derive(Debug)]
 pub struct PayOrderResult {
     pub order: Order,
     pub payment: PaymentReceipt,
@@ -146,24 +180,38 @@ impl PayOrderUseCase {
 
     pub fn execute(&self, cmd: PayOrderCommand) -> Result<PayOrderResult, OrderError> {
         let order_id = cmd.order_id.trim();
-        let mut order = self
-            .order_repo
-            .find_by_id(order_id)?
-            .ok_or_else(|| OrderError::OrderNotFound(order_id.to_string()))?;
 
-        order.ensure_owner(&cmd.user_id)?;
-        order.ensure_payable()?;
+        let mut order = self.order_repo.begin_payment(order_id, &cmd.user_id)?;
 
-        // Lưu ý production: bước kiểm tra -> thu tiền -> lưu thường đi kèm transaction / idempotency key
-        let receipt = self.payment_processor.charge(
+        let receipt = match self.payment_processor.charge(
             &order.id,
             &order.user_id,
             order.total_vnd,
             cmd.method,
-        )?;
+        ) {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                if let Err(abort_err) = self.order_repo.abort_payment(&order.id) {
+                    eprintln!(
+                        "[LỖI HOÀN TRẠNG THÁI] Không đưa đơn '{}' về PendingPayment: {abort_err}",
+                        order.id
+                    );
+                }
+                return Err(err);
+            }
+        };
 
-        CheckoutDomainService::settle_order(&mut order, &receipt)?;
-        self.order_repo.save(&order)?;
+        if let Err(err) = CheckoutDomainService::settle_order(&mut order, &receipt)
+            .and_then(|()| self.order_repo.save(&order))
+        {
+            if let Err(abort_err) = self.order_repo.abort_payment(&order.id) {
+                eprintln!(
+                    "[LỖI HOÀN TRẠNG THÁI] Không đưa đơn '{}' về PendingPayment: {abort_err}",
+                    order.id
+                );
+            }
+            return Err(err);
+        }
 
         Ok(PayOrderResult {
             order,
@@ -175,10 +223,9 @@ impl PayOrderUseCase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::order::domain::{OrderStatus, PaymentReceiptStatus, ProductSnapshot};
-    use std::collections::HashMap;
+    use crate::domains::order::domain::{OrderStatus, PaymentReceiptStatus};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     struct FakeOrderRepo {
         orders: Mutex<HashMap<String, Order>>,
@@ -211,6 +258,24 @@ mod tests {
         fn find_by_id(&self, id: &str) -> Result<Option<Order>, OrderError> {
             Ok(self.orders.lock().unwrap().get(id).cloned())
         }
+
+        fn begin_payment(&self, id: &str, requester_user_id: &str) -> Result<Order, OrderError> {
+            let mut guard = self.orders.lock().unwrap();
+            let order = guard
+                .get_mut(id)
+                .ok_or_else(|| OrderError::OrderNotFound(id.to_string()))?;
+            order.ensure_owner(requester_user_id)?;
+            order.begin_payment()?;
+            Ok(order.clone())
+        }
+
+        fn abort_payment(&self, id: &str) -> Result<(), OrderError> {
+            let mut guard = self.orders.lock().unwrap();
+            if let Some(order) = guard.get_mut(id) {
+                order.abort_payment();
+            }
+            Ok(())
+        }
     }
 
     struct FakeProductCatalog {
@@ -238,7 +303,7 @@ mod tests {
                     ProductSnapshot {
                         id: String::from("P2"),
                         name: String::from("Tai nghe"),
-                        price_vnd: 2_000_000,
+                        price_vnd: 750_000,
                     },
                     1,
                 ),
@@ -283,6 +348,16 @@ mod tests {
 
     struct FakePaymentProcessor {
         calls: Mutex<u32>,
+        should_decline: AtomicBool,
+    }
+
+    impl FakePaymentProcessor {
+        fn accepting() -> Self {
+            Self {
+                calls: Mutex::new(0),
+                should_decline: AtomicBool::new(false),
+            }
+        }
     }
 
     impl PaymentProcessor for FakePaymentProcessor {
@@ -294,6 +369,11 @@ mod tests {
             method: PaymentMethodKind,
         ) -> Result<PaymentReceipt, OrderError> {
             *self.calls.lock().unwrap() += 1;
+            if self.should_decline.load(Ordering::Relaxed) {
+                return Err(OrderError::PaymentDeclined(String::from(
+                    "Cổng thanh toán từ chối",
+                )));
+            }
             Ok(PaymentReceipt {
                 payment_id: String::from("PAY-TEST-1"),
                 order_id: order_id.to_string(),
@@ -322,7 +402,7 @@ mod tests {
                     },
                     OrderItemInput {
                         product_id: String::from("P2"),
-                        quantity: 5, // vượt tồn kho 1
+                        quantity: 5,
                     },
                 ],
                 discount_code: String::new(),
@@ -330,7 +410,7 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, OrderError::OutOfStock(_)));
-        assert_eq!(catalog.stock_of("P1"), 5); // đã hoàn lại tồn kho P1
+        assert_eq!(catalog.stock_of("P1"), 5);
         assert_eq!(catalog.stock_of("P2"), 1);
     }
 
@@ -356,12 +436,68 @@ mod tests {
     }
 
     #[test]
+    fn create_order_merges_duplicate_product_ids() {
+        let repo = Arc::new(FakeOrderRepo::new());
+        let catalog = Arc::new(FakeProductCatalog::seeded());
+        let uc = CreateOrderUseCase::new(repo, catalog.clone());
+
+        let order = uc
+            .execute(CreateOrderCommand {
+                user_id: String::from("U01"),
+                items: vec![
+                    OrderItemInput {
+                        product_id: String::from("P1"),
+                        quantity: 1,
+                    },
+                    OrderItemInput {
+                        product_id: String::from(" P1 "),
+                        quantity: 2,
+                    },
+                ],
+                discount_code: String::new(),
+            })
+            .unwrap();
+
+        assert_eq!(*catalog.reserve_calls.lock().unwrap(), 1);
+        assert_eq!(order.items.len(), 1);
+        assert_eq!(order.items[0].quantity, 3);
+        assert_eq!(order.total_vnd, 3_000_000);
+        assert_eq!(catalog.stock_of("P1"), 2);
+    }
+
+    #[test]
+    fn create_order_rolls_back_stock_and_keeps_seq_when_vip100k_below_min() {
+        let repo = Arc::new(FakeOrderRepo::new());
+        let catalog = Arc::new(FakeProductCatalog::seeded());
+        let uc = CreateOrderUseCase::new(repo.clone(), catalog.clone());
+
+        let err = uc
+            .execute(CreateOrderCommand {
+                user_id: String::from("U01"),
+                items: vec![OrderItemInput {
+                    product_id: String::from("P2"),
+                    quantity: 1,
+                }],
+                discount_code: String::from("VIP100K"),
+            })
+            .unwrap_err();
+
+        assert_eq!(
+            err,
+            OrderError::DiscountMinSubtotalNotMet {
+                min_subtotal: 1_000_000,
+                actual_subtotal: 750_000,
+            }
+        );
+        assert_eq!(catalog.stock_of("P2"), 1);
+        assert_eq!(repo.next_id().unwrap(), "ORD-TEST-1");
+    }
+
+    #[test]
     fn create_order_and_pay_order_full_flow() {
         let repo = Arc::new(FakeOrderRepo::new());
         let catalog = Arc::new(FakeProductCatalog::seeded());
-        let payment_processor = Arc::new(FakePaymentProcessor {
-            calls: Mutex::new(0),
-        });
+        let payment_processor = Arc::new(FakePaymentProcessor::accepting());
 
         let create_uc = CreateOrderUseCase::new(repo.clone(), catalog.clone());
         let pay_uc = PayOrderUseCase::new(repo, payment_processor.clone());
@@ -397,9 +533,7 @@ mod tests {
     fn pay_order_rejects_other_user_and_double_payment() {
         let repo = Arc::new(FakeOrderRepo::new());
         let catalog = Arc::new(FakeProductCatalog::seeded());
-        let payment_processor = Arc::new(FakePaymentProcessor {
-            calls: Mutex::new(0),
-        });
+        let payment_processor = Arc::new(FakePaymentProcessor::accepting());
 
         let create_uc = CreateOrderUseCase::new(repo.clone(), catalog);
         let pay_uc = PayOrderUseCase::new(repo, payment_processor.clone());
@@ -421,8 +555,7 @@ mod tests {
                 user_id: String::from("U02"),
                 method: PaymentMethodKind::BankTransfer,
             })
-            .err()
-            .unwrap();
+            .unwrap_err();
         assert_eq!(err_user, OrderError::Forbidden);
         assert_eq!(*payment_processor.calls.lock().unwrap(), 0);
 
@@ -432,7 +565,6 @@ mod tests {
                 user_id: String::from("U01"),
                 method: PaymentMethodKind::BankTransfer,
             })
-            .ok()
             .unwrap();
 
         let err_dup = pay_uc
@@ -441,8 +573,7 @@ mod tests {
                 user_id: String::from("U01"),
                 method: PaymentMethodKind::BankTransfer,
             })
-            .err()
-            .unwrap();
+            .unwrap_err();
         assert_eq!(
             err_dup,
             OrderError::OrderNotPayable {
@@ -450,5 +581,54 @@ mod tests {
             }
         );
         assert_eq!(*payment_processor.calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn pay_order_reverts_to_pending_on_decline_and_allows_retry() {
+        let repo = Arc::new(FakeOrderRepo::new());
+        let catalog = Arc::new(FakeProductCatalog::seeded());
+        let payment_processor = Arc::new(FakePaymentProcessor::accepting());
+        payment_processor
+            .should_decline
+            .store(true, Ordering::Relaxed);
+
+        let create_uc = CreateOrderUseCase::new(repo.clone(), catalog);
+        let pay_uc = PayOrderUseCase::new(repo.clone(), payment_processor.clone());
+
+        let order = create_uc
+            .execute(CreateOrderCommand {
+                user_id: String::from("U01"),
+                items: vec![OrderItemInput {
+                    product_id: String::from("P1"),
+                    quantity: 1,
+                }],
+                discount_code: String::new(),
+            })
+            .unwrap();
+
+        let err = pay_uc
+            .execute(PayOrderCommand {
+                order_id: order.id.clone(),
+                user_id: String::from("U01"),
+                method: PaymentMethodKind::Momo,
+            })
+            .unwrap_err();
+        assert!(matches!(err, OrderError::PaymentDeclined(_)));
+        assert_eq!(
+            repo.find_by_id(&order.id).unwrap().unwrap().status,
+            OrderStatus::PendingPayment
+        );
+
+        payment_processor
+            .should_decline
+            .store(false, Ordering::Relaxed);
+        let retried = pay_uc
+            .execute(PayOrderCommand {
+                order_id: order.id,
+                user_id: String::from("U01"),
+                method: PaymentMethodKind::BankTransfer,
+            })
+            .unwrap();
+        assert_eq!(retried.order.status, OrderStatus::Paid);
     }
 }

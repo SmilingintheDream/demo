@@ -230,7 +230,10 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(get_uc.execute(&saved.id, "U02"), Err(PaymentError::Forbidden));
+        assert_eq!(
+            get_uc.execute(&saved.id, "U02"),
+            Err(PaymentError::Forbidden)
+        );
         assert_eq!(get_uc.execute(&saved.id, "U01").unwrap(), saved);
     }
 }

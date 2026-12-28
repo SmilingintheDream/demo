@@ -10,8 +10,10 @@ use crate::shared::auth::{AuthError, CallerIdentity, TokenVerifier, extract_bear
 pub const AUTHORIZATION_HEADER: &str = "authorization";
 pub const USER_ID_HEADER: &str = "x-user-id";
 
-fn map_auth_error(err: AuthError) -> Status {
-    Status::unauthenticated(err.to_string())
+impl From<AuthError> for Status {
+    fn from(err: AuthError) -> Self {
+        Status::unauthenticated(err.to_string())
+    }
 }
 
 #[derive(Clone)]
@@ -32,12 +34,10 @@ impl Interceptor for AuthInterceptor {
             .get(AUTHORIZATION_HEADER)
             .map(|v| v.to_str())
             .transpose()
-            .map_err(|_| {
-                Status::unauthenticated("Header authorization không phải ASCII hợp lệ")
-            })?;
+            .map_err(|_| Status::unauthenticated("Header authorization không phải ASCII hợp lệ"))?;
 
-        let token = extract_bearer_token(raw_header).map_err(map_auth_error)?;
-        let identity = self.verifier.verify(token).map_err(map_auth_error)?;
+        let token = extract_bearer_token(raw_header)?;
+        let identity = self.verifier.verify(token)?;
 
         req.extensions_mut().insert(identity);
         Ok(req)
@@ -56,7 +56,8 @@ pub fn require_scope<'a, T>(
     if !caller.has_scope(required_scope) {
         return Err(Status::permission_denied(format!(
             "Service '{}' không có quyền '{}'",
-            caller.service_id, required_scope
+            caller.service_id(),
+            required_scope
         )));
     }
 
@@ -77,23 +78,26 @@ pub fn extract_user_id<T>(req: &Request<T>) -> Result<String, Status> {
 
 #[derive(Clone)]
 pub struct BearerTokenInterceptor {
-    token: Arc<str>,
+    header_value: MetadataValue<Ascii>,
 }
 
 impl BearerTokenInterceptor {
-    pub fn new(token: String) -> Self {
-        Self {
-            token: Arc::from(token),
+    pub fn try_new(token: &str) -> Result<Self, Status> {
+        let clean = token.trim();
+        if clean.is_empty() {
+            return Err(Status::invalid_argument("Service token không được rỗng"));
         }
+        let header_value: MetadataValue<Ascii> = format!("Bearer {clean}")
+            .parse()
+            .map_err(|_| Status::invalid_argument("Service token chứa ký tự không phải ASCII"))?;
+        Ok(Self { header_value })
     }
 }
 
 impl Interceptor for BearerTokenInterceptor {
     fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
-        let value: MetadataValue<Ascii> = format!("Bearer {}", self.token)
-            .parse()
-            .map_err(|_| Status::internal("Service token chứa ký tự không hợp lệ"))?;
-        req.metadata_mut().insert(AUTHORIZATION_HEADER, value);
+        req.metadata_mut()
+            .insert(AUTHORIZATION_HEADER, self.header_value.clone());
         Ok(req)
     }
 }
@@ -139,7 +143,7 @@ mod tests {
 
         let verified = interceptor.call(req).unwrap();
         let caller = require_scope(&verified, "order:create").unwrap();
-        assert_eq!(caller.service_id, "entry-api");
+        assert_eq!(caller.service_id(), "entry-api");
     }
 
     #[test]
@@ -171,12 +175,27 @@ mod tests {
 
     #[test]
     fn client_interceptor_and_user_id_roundtrip() {
-        let mut client_interceptor = BearerTokenInterceptor::new(String::from("tok_entry"));
+        let mut client_interceptor = BearerTokenInterceptor::try_new("tok_entry").unwrap();
         let mut req = client_interceptor.call(Request::new(())).unwrap();
         attach_user_id(&mut req, "U01").unwrap();
 
         let mut server_interceptor = demo_interceptor();
         let verified = server_interceptor.call(req).unwrap();
         assert_eq!(extract_user_id(&verified).unwrap(), "U01");
+    }
+
+    #[test]
+    fn client_interceptor_rejects_empty_or_non_ascii_token() {
+        assert_eq!(
+            BearerTokenInterceptor::try_new("   ").err().unwrap().code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            BearerTokenInterceptor::try_new("tok\ninvalid")
+                .err()
+                .unwrap()
+                .code(),
+            Code::InvalidArgument
+        );
     }
 }

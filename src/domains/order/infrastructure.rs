@@ -54,18 +54,67 @@ impl OrderRepository for InMemoryOrderRepo {
             .map_err(|_| OrderError::Internal(String::from("Lỗi đọc khóa kho đơn hàng")))?;
         Ok(guard.get(id).cloned())
     }
+
+    fn begin_payment(&self, id: &str, requester_user_id: &str) -> Result<Order, OrderError> {
+        let mut guard = self
+            .orders
+            .write()
+            .map_err(|_| OrderError::Internal(String::from("Lỗi ghi khóa kho đơn hàng")))?;
+
+        let order = guard
+            .get_mut(id)
+            .ok_or_else(|| OrderError::OrderNotFound(id.to_string()))?;
+
+        order.ensure_owner(requester_user_id)?;
+        order.begin_payment()?;
+        Ok(order.clone())
+    }
+
+    fn abort_payment(&self, id: &str) -> Result<(), OrderError> {
+        let mut guard = self
+            .orders
+            .write()
+            .map_err(|_| OrderError::Internal(String::from("Lỗi ghi khóa kho đơn hàng")))?;
+
+        if let Some(order) = guard.get_mut(id) {
+            order.abort_payment();
+        }
+        Ok(())
+    }
 }
 
+impl From<ProductError> for OrderError {
+    fn from(err: ProductError) -> Self {
+        let msg = err.to_string();
+        match err {
+            ProductError::NotFound(id) => OrderError::ProductNotFound(id),
+            ProductError::InvalidQuantity => OrderError::InvalidQuantity,
+            ProductError::OutOfStock { .. } => OrderError::OutOfStock(msg),
+            ProductError::Internal(reason) => OrderError::Internal(reason),
+        }
+    }
+}
+
+impl From<PaymentError> for OrderError {
+    fn from(err: PaymentError) -> Self {
+        let msg = err.to_string();
+        match err {
+            PaymentError::GatewayDeclined(reason) => OrderError::PaymentDeclined(reason),
+            PaymentError::InvalidAmount
+            | PaymentError::InvalidOrderId
+            | PaymentError::InvalidUserId => OrderError::InvalidPaymentInput(msg),
+            PaymentError::Internal(reason) => OrderError::Internal(reason),
+            PaymentError::NotFound(_) | PaymentError::Forbidden => OrderError::Internal(msg),
+        }
+    }
+}
 pub struct LocalProductCatalogAdapter {
     reserve_uc: Arc<ReserveStockUseCase>,
     release_uc: Arc<ReleaseStockUseCase>,
 }
 
 impl LocalProductCatalogAdapter {
-    pub fn new(
-        reserve_uc: Arc<ReserveStockUseCase>,
-        release_uc: Arc<ReleaseStockUseCase>,
-    ) -> Self {
+    pub fn new(reserve_uc: Arc<ReserveStockUseCase>, release_uc: Arc<ReleaseStockUseCase>) -> Self {
         Self {
             reserve_uc,
             release_uc,
@@ -73,22 +122,9 @@ impl LocalProductCatalogAdapter {
     }
 }
 
-fn map_product_error(err: ProductError) -> OrderError {
-    let msg = err.to_string();
-    match err {
-        ProductError::NotFound(id) => OrderError::ProductNotFound(id),
-        ProductError::InvalidQuantity => OrderError::InvalidQuantity,
-        ProductError::OutOfStock { .. } => OrderError::OutOfStock(msg),
-        ProductError::Internal(reason) => OrderError::Internal(reason),
-    }
-}
-
 impl ProductCatalog for LocalProductCatalogAdapter {
     fn reserve_item(&self, product_id: &str, quantity: u32) -> Result<ProductSnapshot, OrderError> {
-        let product = self
-            .reserve_uc
-            .execute(product_id, quantity)
-            .map_err(map_product_error)?;
+        let product = self.reserve_uc.execute(product_id, quantity)?;
 
         Ok(ProductSnapshot {
             id: product.id,
@@ -98,9 +134,8 @@ impl ProductCatalog for LocalProductCatalogAdapter {
     }
 
     fn release_item(&self, product_id: &str, quantity: u32) -> Result<(), OrderError> {
-        self.release_uc
-            .execute(product_id, quantity)
-            .map_err(map_product_error)
+        self.release_uc.execute(product_id, quantity)?;
+        Ok(())
     }
 }
 
@@ -111,18 +146,6 @@ pub struct LocalPaymentAdapter {
 impl LocalPaymentAdapter {
     pub fn new(charge_uc: Arc<ChargePaymentUseCase>) -> Self {
         Self { charge_uc }
-    }
-}
-
-fn map_payment_error(err: PaymentError) -> OrderError {
-    let msg = err.to_string();
-    match err {
-        PaymentError::GatewayDeclined(reason) => OrderError::PaymentDeclined(reason),
-        PaymentError::InvalidAmount
-        | PaymentError::InvalidOrderId
-        | PaymentError::InvalidUserId => OrderError::InvalidPaymentInput(msg),
-        PaymentError::Internal(reason) => OrderError::Internal(reason),
-        PaymentError::NotFound(_) | PaymentError::Forbidden => OrderError::Internal(msg),
     }
 }
 
@@ -139,15 +162,12 @@ impl PaymentProcessor for LocalPaymentAdapter {
             PaymentMethodKind::BankTransfer => PaymentMethod::BankTransfer,
         };
 
-        let payment = self
-            .charge_uc
-            .execute(ChargePaymentCommand {
-                order_id: order_id.to_string(),
-                user_id: user_id.to_string(),
-                amount_vnd,
-                method: payment_method,
-            })
-            .map_err(map_payment_error)?;
+        let payment = self.charge_uc.execute(ChargePaymentCommand {
+            order_id: order_id.to_string(),
+            user_id: user_id.to_string(),
+            amount_vnd,
+            method: payment_method,
+        })?;
 
         let status = match payment.status {
             PaymentStatus::Succeeded => PaymentReceiptStatus::Succeeded,

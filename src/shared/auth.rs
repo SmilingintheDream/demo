@@ -1,21 +1,28 @@
+use std::collections::HashSet;
+use std::hint::black_box;
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerIdentity {
-    pub service_id: String,
-    pub scopes: Vec<String>,
+    service_id: Arc<str>,
+    scopes: Arc<HashSet<String>>,
 }
 
 impl CallerIdentity {
     pub fn new(service_id: &str, scopes: &[&str]) -> Self {
         Self {
-            service_id: service_id.to_string(),
-            scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+            service_id: Arc::from(service_id),
+            scopes: Arc::new(scopes.iter().map(|s| (*s).to_string()).collect()),
         }
     }
 
+    pub fn service_id(&self) -> &str {
+        &self.service_id
+    }
+
     pub fn has_scope(&self, required: &str) -> bool {
-        self.scopes.iter().any(|scope| scope == required)
+        self.scopes.contains(required)
     }
 }
 
@@ -30,7 +37,6 @@ pub enum AuthError {
     #[error("Token nội bộ không hợp lệ hoặc đã hết hạn")]
     InvalidToken,
 }
-
 pub trait TokenVerifier: Send + Sync {
     fn verify(&self, token: &str) -> Result<CallerIdentity, AuthError>;
 }
@@ -50,14 +56,14 @@ pub fn extract_bearer_token(raw_header: Option<&str>) -> Result<&str, AuthError>
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let max_len = a.len().max(b.len());
+    let mut diff = u8::from(a.len() != b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= black_box(x ^ y);
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    black_box(diff) == 0
 }
 
 pub struct ServiceCredential {
@@ -70,6 +76,7 @@ impl ServiceCredential {
         Self { token, identity }
     }
 }
+
 pub struct StaticTokenVerifier {
     credentials: Vec<ServiceCredential>,
 }
@@ -88,9 +95,7 @@ impl TokenVerifier for StaticTokenVerifier {
 
         let mut matched: Option<CallerIdentity> = None;
         for cred in &self.credentials {
-            if !cred.token.is_empty()
-                && constant_time_eq(token.as_bytes(), cred.token.as_bytes())
-            {
+            if !cred.token.is_empty() && constant_time_eq(token.as_bytes(), cred.token.as_bytes()) {
                 matched = Some(cred.identity.clone());
             }
         }
@@ -134,7 +139,7 @@ mod tests {
     fn verify_returns_matching_identity_and_scopes() {
         let verifier = sample_verifier();
         let id = verifier.verify("tok_entry_secret").unwrap();
-        assert_eq!(id.service_id, "entry-api");
+        assert_eq!(id.service_id(), "entry-api");
         assert!(id.has_scope("product:read"));
         assert!(!id.has_scope("payment:charge"));
     }
@@ -144,5 +149,12 @@ mod tests {
         let verifier = sample_verifier();
         assert_eq!(verifier.verify("wrong_token"), Err(AuthError::InvalidToken));
         assert_eq!(verifier.verify(""), Err(AuthError::MissingToken));
+    }
+
+    #[test]
+    fn constant_time_eq_handles_equal_and_different_lengths() {
+        assert!(constant_time_eq(b"secret_123", b"secret_123"));
+        assert!(!constant_time_eq(b"secret_123", b"secret_124"));
+        assert!(!constant_time_eq(b"secret", b"secret_123"));
     }
 }

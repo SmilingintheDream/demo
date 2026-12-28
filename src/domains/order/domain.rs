@@ -3,6 +3,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderStatus {
     PendingPayment,
+    Paying,
     Paid,
     Cancelled,
 }
@@ -68,7 +69,7 @@ pub enum DiscountPolicy {
     None,
     Percent(u64),
     FixedAmount(u64),
-    FixedWithMin {amount: u64, min_subtotal: u64},
+    FixedWithMin { amount: u64, min_subtotal: u64 },
 }
 
 impl DiscountPolicy {
@@ -77,9 +78,12 @@ impl DiscountPolicy {
         match normalized.as_str() {
             "" => Ok(Self::None),
             "SALE10" => Ok(Self::Percent(10)),
-            "FLAT50K" => Ok(Self::FixedAmount(50_000)),
             "SALE20" => Ok(Self::Percent(20)),
-            "VIP100K" => Ok(Self::FixedWithMin{amount: 100_000, min_subtotal: 1_000_000}),
+            "FLAT50K" => Ok(Self::FixedAmount(50_000)),
+            "VIP100K" => Ok(Self::FixedWithMin {
+                amount: 100_000,
+                min_subtotal: 1_000_000,
+            }),
             _ => Err(OrderError::InvalidDiscountCode(code.trim().to_string())),
         }
     }
@@ -89,11 +93,14 @@ impl DiscountPolicy {
             Self::None => Ok(0),
             Self::Percent(pct) => Ok(((subtotal_vnd as u128 * (*pct as u128)) / 100) as u64),
             Self::FixedAmount(amount) => Ok((*amount).min(subtotal_vnd)),
-            Self::FixedWithMin{amount, min_subtotal} => {
+            Self::FixedWithMin {
+                amount,
+                min_subtotal,
+            } => {
                 if subtotal_vnd < *min_subtotal {
                     return Err(OrderError::DiscountMinSubtotalNotMet {
                         min_subtotal: *min_subtotal,
-                        actual_subtotal: subtotal_vnd
+                        actual_subtotal: subtotal_vnd,
                     });
                 }
                 Ok((*amount).min(subtotal_vnd))
@@ -113,8 +120,16 @@ pub enum OrderError {
     #[error("Mã người dùng không được để trống")]
     InvalidUserId,
 
-    #[error("Mã giảm giá '{0}' không hợp lệ (hỗ trợ: SALE10, FLAT50K, SALE20, VIP100k)")]
+    #[error("Mã giảm giá '{0}' không hợp lệ (hỗ trợ: SALE10, SALE20, FLAT50K, VIP100K)")]
     InvalidDiscountCode(String),
+
+    #[error(
+        "Mã giảm giá yêu cầu tạm tính tối thiểu {min_subtotal}đ (hiện tại: {actual_subtotal}đ)"
+    )]
+    DiscountMinSubtotalNotMet {
+        min_subtotal: u64,
+        actual_subtotal: u64,
+    },
 
     #[error("Không tìm thấy sản phẩm '{0}'")]
     ProductNotFound(String),
@@ -151,12 +166,6 @@ pub enum OrderError {
 
     #[error("Lỗi nội bộ đơn hàng: {0}")]
     Internal(String),
-
-    #[error("Mã giảm giá yêu cầu tạm tính tối thiểu {min_subtotal}đ (hiện tại: {actual_subtotal}đ)")]
-    DiscountMinSubtotalNotMet {
-        min_subtotal: u64,
-        actual_subtotal: u64,
-    },
 }
 
 impl Order {
@@ -176,8 +185,32 @@ impl Order {
         Ok(())
     }
 
-    pub fn mark_paid(&mut self, payment_id: String) -> Result<(), OrderError> {
+    pub fn begin_payment(&mut self) -> Result<(), OrderError> {
         self.ensure_payable()?;
+        self.status = OrderStatus::Paying;
+        Ok(())
+    }
+
+    pub fn abort_payment(&mut self) {
+        if self.status == OrderStatus::Paying {
+            self.status = OrderStatus::PendingPayment;
+        }
+    }
+
+    fn ensure_settleable(&self) -> Result<(), OrderError> {
+        if !matches!(
+            self.status,
+            OrderStatus::PendingPayment | OrderStatus::Paying
+        ) {
+            return Err(OrderError::OrderNotPayable {
+                status: self.status,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn mark_paid(&mut self, payment_id: String) -> Result<(), OrderError> {
+        self.ensure_settleable()?;
         self.status = OrderStatus::Paid;
         self.payment_id = Some(payment_id);
         Ok(())
@@ -241,7 +274,7 @@ impl CheckoutDomainService {
     }
 
     pub fn settle_order(order: &mut Order, receipt: &PaymentReceipt) -> Result<(), OrderError> {
-        order.ensure_payable()?;
+        order.ensure_settleable()?;
 
         if receipt.status != PaymentReceiptStatus::Succeeded {
             return Err(OrderError::PaymentNotSucceeded);
@@ -267,6 +300,8 @@ pub trait OrderRepository: Send + Sync {
     fn next_id(&self) -> Result<String, OrderError>;
     fn save(&self, order: &Order) -> Result<(), OrderError>;
     fn find_by_id(&self, id: &str) -> Result<Option<Order>, OrderError>;
+    fn begin_payment(&self, id: &str, requester_user_id: &str) -> Result<Order, OrderError>;
+    fn abort_payment(&self, id: &str) -> Result<(), OrderError>;
 }
 
 pub trait ProductCatalog: Send + Sync {
@@ -371,6 +406,51 @@ mod tests {
     }
 
     #[test]
+    fn sale20_code_parses_and_calculates_discount() {
+        let policy = DiscountPolicy::from_code("  sale20 ").unwrap();
+        assert_eq!(policy, DiscountPolicy::Percent(20));
+        assert_eq!(policy.calculate_discount(1_000_000), Ok(200_000));
+    }
+
+    #[test]
+    fn vip100k_rejects_when_subtotal_below_minimum() {
+        let policy = DiscountPolicy::from_code("  vip100k ").unwrap();
+        let res = policy.calculate_discount(999_999);
+
+        assert_eq!(
+            res,
+            Err(OrderError::DiscountMinSubtotalNotMet {
+                min_subtotal: 1_000_000,
+                actual_subtotal: 999_999,
+            })
+        );
+    }
+
+    #[test]
+    fn vip100k_applies_at_exact_minimum_subtotal() {
+        let policy = DiscountPolicy::from_code("VIP100K").unwrap();
+        let lines = vec![(
+            ProductSnapshot {
+                id: String::from("P1"),
+                name: String::from("Bàn phím"),
+                price_vnd: 1_000_000,
+            },
+            1,
+        )];
+
+        let order = CheckoutDomainService::build_order(
+            String::from("ORD-VIP"),
+            String::from("U01"),
+            &lines,
+            policy,
+        )
+        .unwrap();
+
+        assert_eq!(order.discount_vnd, 100_000);
+        assert_eq!(order.total_vnd, 900_000);
+    }
+
+    #[test]
     fn settle_order_rejects_mismatch_and_prevents_double_pay() {
         let lines = vec![(
             ProductSnapshot {
@@ -423,48 +503,33 @@ mod tests {
     }
 
     #[test]
-    fn sale20_code_parses_and_calculates_discount() {
-        let policy = DiscountPolicy::from_code("  sale20 ").unwrap();
-        assert_eq!(policy, DiscountPolicy::Percent(20));
-
-        let giam_gia = policy.calculate_discount(1_000_000);
-        assert_eq!(giam_gia, Ok(200_000));
-    }
-
-    #[test]
-    fn vip100k_rejects_when_subtotal_below_minimum() {
-        let policy = DiscountPolicy::from_code("  vip100k ").unwrap();
-        let res = policy.calculate_discount(999_999);
-
-        assert_eq!(
-            res,
-            Err(OrderError::DiscountMinSubtotalNotMet {
-                min_subtotal: 1_000_000,
-                actual_subtotal: 999_999
-            })
-        );
-    }
-
-    #[test]
-    fn vip100k_applies_at_exact_minimum_subtotal() {
-        let policy = DiscountPolicy::from_code("VIP100K").unwrap();
+    fn order_payment_lock_transitions_and_reverts() {
         let lines = vec![(
             ProductSnapshot {
                 id: String::from("P1"),
-                name: String::from("Bàn Phím"),
-                price_vnd: 1_000_000,
+                name: String::from("Chuột"),
+                price_vnd: 200_000,
             },
             1,
         )];
-        let order = CheckoutDomainService::build_order(
-            String::from("ORD-VIP"),
+        let mut order = CheckoutDomainService::build_order(
+            String::from("ORD-5"),
             String::from("U01"),
             &lines,
-            policy,
+            DiscountPolicy::None,
         )
         .unwrap();
 
-        assert_eq!(order.discount_vnd, 100_000);
-        assert_eq!(order.total_vnd, 900_000);
+        order.begin_payment().unwrap();
+        assert_eq!(order.status, OrderStatus::Paying);
+        assert_eq!(
+            order.begin_payment(),
+            Err(OrderError::OrderNotPayable {
+                status: OrderStatus::Paying
+            })
+        );
+
+        order.abort_payment();
+        assert_eq!(order.status, OrderStatus::PendingPayment);
     }
 }
